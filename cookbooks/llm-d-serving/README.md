@@ -1,30 +1,22 @@
-# llm-d Serving with Valkey
+# Cache Aware Prompt Routing
 
 This recipe adds an llm-d router in front of two vLLM servers. llm-d is an
 open-source, Kubernetes-native stack for distributed LLM inference. We will use
-Valkey for `kv-caching` as per the KV-caching recipe, but we also add storing
-the prefix-cache index in Valkey as well. The `prefix-cache` index stores which
-servers contain which 64-token blocks of the request in their own prefix cache.
-This information lets the router point the request to the server that has the
-most 64-token blocks of the request in its prefix cache. The more blocks in the
-cache the less new processing is required for the given request.
+Valkey for `kv-caching` as per the Valkey KV-caching recipe, but we also add
+storing the prefix-cache index in Valkey as well. The `prefix-cache` index
+stores which servers contain which 64-token blocks of the request in their own
+prefix cache. This information lets the router point the request to the server
+that has the most 64-token blocks of the request in its prefix cache. The more
+blocks in the cache the less new processing is required for the given request.
 
-Valkey adds the advantage of surviving router restarts. By keeping the index in
-Valkey instead of the router's memory, a restarted router keeps routing
-follow-ups to the server that holds the conversation, even when the replicas'
-replay buffers (the short history of recent cache events a router rebuilds from)
-no longer reach back to those conversations. While the router runs, it routes
-the same whether the index is in Valkey or in its memory. The router itself is
-not optional, though: in this recipe it is the only thing that writes and reads
-the index. Without it the shared KV cache still works, but requests go wherever
-they are sent, so more follow-ups may reach a server that doesn't have the
-conversation and load it from Valkey instead of finding it in memory. If you
-already use Valkey for KV caching, adding the index is a configuration change: a
-database of its own on the same Valkey standalone node (not a cluster) and a
-router config that points at it.
+**Difficulty:** Advanced · Python · ~30 min
+
+**Who is this for:** Engineers serving LLMs on more than one vLLM instance who want to see what a cache-aware router does, and how Valkey helps.
+
+Keeping the prefix-cache index in Valkey lets routing survive router restarts. A router with an in-memory index starts empty after a restart and rebuilds only from the replicas' replay buffers - the short history of recent cache events - so it loses older conversations and routes their follow-ups by load alone. A router that reads its index from Valkey picks up where it left off and keeps sending each follow-up to the server that holds the conversation. While the router keeps running, routing is the same whether the index is in its memory or in Valkey.
 
 This recipe configures an llm-d router (Envoy + EPP) in front of two vLLM
-instances and uses Valkey for three things:
+instances and uses Valkey in three roles:
 
 - **Prefix-cache index:** Track which server has the prompt prefix cached, so
   follow-up requests go to a server that can start answering sooner.
@@ -57,15 +49,14 @@ This Compose stack and the timings shown here were tested only on CPU. A GPU
 version would need an appropriate vLLM image, GPU device configuration, and
 router load settings calibrated for that hardware.
 
-This recipe builds on the [KV caching recipe](../kv-caching/), which shares one
-KV cache between two vLLM servers through Valkey. You don't need to run that
+This recipe builds on the [Valkey KV caching recipe](../kv-caching/), which shares one KV cache between two vLLM servers through Valkey. You don't need to run that
 recipe first: this stack starts its own copy of those servers. Here, llm-d's
 router (Envoy plus its Endpoint Picker) runs without Kubernetes, and llm-d's
 batch processor sends admitted jobs through the same router.
 
 ## What you'll have working at the end
 
-A seven-container stack and a notebook that walks through it on CPU. You'll
+You'll have a stack on CPU with two vLLM servers for inference, llm-d's router (Envoy and its endpoint picker) for cache-aware routing, a batch processor, an LMCache server for distributed external KV caching, and one Valkey server. Together they route each prompt to the server that already holds its cache. You'll
 measure the three ways a server can get a reviewer's first token (recompute,
 load from Valkey, local hit); see the router send every follow-up back to the
 server holding the conversation, compared with random routing; fill one server
@@ -101,6 +92,14 @@ its whole database and reading each key as a hash. In a database shared with
 LMCache's string keys that scan fails with `WRONGTYPE` and leaves stale entries
 behind, so the index lives in database 1. The notebook's "Notes on the router
 index" explains this in more detail.
+
+The LMCache server runs with `--l2-store-policy skip_l1` and a tiny L1
+(`--l1-size-gb 0.05`). L1 is the server's own memory tier. With this policy it
+only buffers writes on their way to Valkey, so every KV load a replica gets from
+LMCache is read from Valkey. That is deliberate: it shows Valkey's contribution
+in isolation. A production deployment would usually keep a large L1 in front of
+Valkey, so hot chunks come from memory and Valkey is the larger shared tier
+behind it. Load times there would be lower than the ones shown here.
 
 `EPP_STRATEGY` selects the router config the EPP loads: `precise-valkey`
 (default), `precise-memory` or `random`. The notebook switches between them
