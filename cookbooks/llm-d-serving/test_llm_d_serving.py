@@ -83,8 +83,15 @@ def _yaml(path: Path):
 
 
 def _command_text(service: dict) -> str:
+    """The service's command with shell comment lines removed.
+
+    The Compose commands explain their flags in ``#`` comment lines that name the
+    same flags. A check on the raw text would pass on a comment even if the real
+    flag changed or went away.
+    """
     command = service["command"]
-    return " ".join(command) if isinstance(command, list) else command
+    text = " ".join(command) if isinstance(command, list) else command
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
 
 
 def _plugin(config: dict, plugin_type: str) -> dict:
@@ -600,6 +607,21 @@ def _remove_batch_jobs(valkey, job_ids, queue_name="request-sortedset", result_n
     valkey.delete([*extra_keys, *[f"request-active:{job_id}" for job_id in job_ids]])
 
 
+def _wait_until_gone(valkey, keys, timeout_s: float = 5.0) -> bool:
+    """True once none of ``keys`` exists, polling for up to ``timeout_s``.
+
+    llm-d-async pushes a job's result and then deletes its ``request-active``
+    key in a separate call, so the result can be visible a moment before the
+    key is gone.
+    """
+    deadline = time.monotonic() + timeout_s
+    while valkey.exists(list(keys)):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
 def _conversation() -> list:
     # Random hex tokenizes into a variable number of tokens, and the tag appears
     # in every clause, so the prompt length varies by ~180 tokens. With 36
@@ -728,7 +750,7 @@ def test_batch_job_from_python_runs_through_the_router(valkey):
         assert json.loads(result["payload"])["choices"]
         after = _counters_until(lambda c: sum(c[n]["served"] - before[n]["served"] for n in c) >= 1)
         assert sum(after[n]["served"] - before[n]["served"] for n in after) >= 1
-        assert not valkey.exists([f"request-active:{job_id}"]), "processor cleans up the job state"
+        assert _wait_until_gone(valkey, [f"request-active:{job_id}"]), "processor cleans up the job state"
     finally:
         # On a timeout the job may still be queued, or its result may arrive later.
         _remove_batch_jobs(valkey, {job_id})
@@ -813,7 +835,8 @@ def test_per_user_quota_holds_excess_batch_jobs_until_the_window_expires(valkey,
         assert all(result["status_code"] == 200 for result in completed.values())
         assert all(json.loads(result["payload"])["choices"] for result in completed.values())
         assert not queued_jobs()
-        assert not valkey.exists([f"request-active:{job_id}" for job_id in job_ids])
+        assert _wait_until_gone(valkey, [f"request-active:{job_id}" for job_id in job_ids]), \
+            "processor cleans up the job state"
     finally:
         # Preserve other users' queued jobs and results, including on failure.
         _remove_batch_jobs(valkey, job_ids, queue["queue_name"], queue["result_queue_name"],
